@@ -1,0 +1,4 @@
+playwright
+pytest-playwright
+undetected-chromedriver
+selenium
