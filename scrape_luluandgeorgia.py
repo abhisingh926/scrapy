@@ -23,10 +23,10 @@ def human_scroll(driver):
 CSV_FILE     = "luluandgeorgia_products.csv"
 FIELDNAMES   = [
     'product_name', 'product_url', 'colors', 'sizes',
-    'description', 'material', 'construction', 'made_in',
-    'overall_dimensions', 'rug_thickness', 'care',
+    'price', 'description', 'material', 'construction', 'made_in',
+    'overall_dimensions', 'care', 'best_seller',
 ]
-CATEGORY_URL = "https://www.luluandgeorgia.com/collections/rugs?srsltid=AfmBOorfkx7OAkemJOvZNSIxaAtLC9vPl_6aRlN1jsNdWw2zOhYs-UM7"
+CATEGORY_URL = "https://www.luluandgeorgia.com/collections/rugs"
 
 # ── persistence ───────────────────────────────────────────────────────────────
 
@@ -52,33 +52,40 @@ def append_row(row):
 
 def load_all_product_urls(driver):
     CARD_SEL = "li.ais-Hits-item.hit-product-card"
-    prev_count = 0
+    no_change_streak = 0
 
     while True:
+        # Scroll to bottom to trigger lazy loading
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-        human_sleep(3.0, 5.0)
+        human_sleep(2.5, 4.0)
 
-        # Click "Load More" button if present
-        try:
-            btn = driver.find_element(
-                By.XPATH,
-                "//button[contains(translate(normalize-space(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'LOAD MORE')"
-                " or contains(translate(normalize-space(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ'),'SHOW MORE')]"
-            )
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
-            human_sleep(0.6, 1.2)
-            driver.execute_script("arguments[0].click();", btn)
+        # Click "Load More" / "Show More" button if visible
+        clicked = driver.execute_script("""
+            var btns = document.querySelectorAll('button');
+            for (var b of btns) {
+                var txt = b.textContent.trim().toUpperCase();
+                if ((txt.includes('LOAD MORE') || txt.includes('SHOW MORE')) && b.offsetParent !== null) {
+                    b.scrollIntoView({block: 'center'});
+                    b.click();
+                    return true;
+                }
+            }
+            return false;
+        """)
+        if clicked:
             print("  Clicked 'Load More'...")
-            human_sleep(3.0, 5.0)
-        except Exception:
-            pass
+            human_sleep(3.5, 5.5)
+            no_change_streak = 0
+        else:
+            no_change_streak += 1
 
         current_count = len(driver.find_elements(By.CSS_SELECTOR, CARD_SEL))
         print(f"  Products visible: {current_count}")
-        if current_count == prev_count:
+
+        # Stop only after 3 consecutive loops with no button and no count change
+        if no_change_streak >= 3:
             print(f"  All products loaded ({current_count} total).")
             break
-        prev_count = current_count
 
     # Extract name + url from each card
     products = driver.execute_script("""
@@ -120,6 +127,29 @@ def scrape_product(driver, url):
     human_sleep(1.0, 2.0)
     human_scroll(driver)
 
+    # ── Click 8' x 10' and capture price ─────────────────────────────────────
+    price = ""
+    try:
+        clicked = driver.execute_script("""
+            // Find the size option whose span text is exactly "8' x 10'"
+            var spans = document.querySelectorAll('span[data-option]');
+            for (var sp of spans) {
+                if (sp.textContent.trim() === "8\\' x 10\\'") {
+                    var lbl = sp.closest('label');
+                    if (lbl) { lbl.click(); return true; }
+                }
+            }
+            return false;
+        """)
+        if clicked:
+            human_sleep(1.0, 2.0)
+            price = driver.execute_script("""
+                var el = document.querySelector('[data-product-price]');
+                return el ? el.textContent.trim() : '';
+            """) or ""
+    except Exception:
+        pass
+
     data = driver.execute_script("""
         // ── Colors ──────────────────────────────────────────────────────────
         var colorInputs = document.querySelectorAll(
@@ -141,12 +171,11 @@ def scrape_product(driver, url):
             if (val && sizes.indexOf(val) === -1) sizes.push(val);
         });
 
-        // ── Description (Designer's Notes) ──────────────────────────────────
-        var descEl = document.querySelector('#middle_designers-notes .btf-section-description, #middle_designers-notes p:not(.details-title)');
-        // grab all <p> text inside designer notes section
-        var descParas = document.querySelectorAll('#middle_designers-notes p:not(.details-title):not(.btf-section-description), .accordion-content p');
+        // ── Description (Designer's Notes only) ─────────────────────────────
+        var descSection = document.querySelector('#middle_designers-notes');
         var description = '';
-        if (descParas.length) {
+        if (descSection) {
+            var descParas = descSection.querySelectorAll('p:not(.details-title)');
             description = Array.from(descParas).map(p => p.textContent.trim()).filter(t => t).join(' ');
         }
 
@@ -164,38 +193,58 @@ def scrape_product(driver, url):
 
         // ── Dimensions ───────────────────────────────────────────────────────
         var overallDim = details['overall_dimensions'] || '';
-        var rugThickness = details['rug_thickness'] || '';
 
         // ── Care ─────────────────────────────────────────────────────────────
-        var careItems = document.querySelectorAll('#middle_care li, .accordion-content li');
-        var care = Array.from(careItems)
-            .map(li => li.textContent.trim())
-            .filter(t => t && !t.includes('Rug Guide'))
-            .join(' | ');
+        var careSection = document.querySelector('#middle_care');
+        var care = '';
+        if (careSection) {
+            care = Array.from(careSection.querySelectorAll('li'))
+                .map(li => li.textContent.trim().replace(/\\s+/g, ' '))
+                .filter(t => t && !t.includes('Rug Guide'))
+                .join(' | ');
+        }
+
+        // ── Best Seller ───────────────────────────────────────────────────────
+        var bestSeller = 'No';
+        document.querySelectorAll('.it-title').forEach(function(el) {
+            if (el.textContent.trim().toLowerCase() === 'best seller') bestSeller = 'Yes';
+        });
 
         return {
             colors: colors,
             sizes: sizes,
             description: description,
-            material: details['content'] || '',
-            construction: details['construction_details'] || '',
+            material: details['content'] || details['pile_content'] || '',
+            construction: (function() {
+                var text = details['construction_details'] || '';
+                if (!text) return '';
+                // Extract the construction type from the first phrase before "rug"
+                // e.g. "Hand-knotted rugs are..." → "Hand-knotted"
+                // e.g. "Flatweave rugs are..." → "Flatweave"
+                var m = text.match(/^([A-Za-z][A-Za-z\-\s]{1,30}?)(?:\s+rug|\s+are|\s+is\b)/i);
+                return m ? m[1].trim() : text.split('.')[0].trim();
+            })(),
             made_in: details['made_in'] || '',
             overall_dimensions: overallDim,
-            rug_thickness: rugThickness,
             care: care,
+            best_seller: bestSeller,
         };
     """) or {}
+
+    def clean(s):
+        return " ".join(str(s).split())  # collapse all whitespace/newlines to single spaces
 
     return {
         "colors":             "[" + ", ".join(data.get("colors", [])) + "]",
         "sizes":              "[" + ", ".join(data.get("sizes",  [])) + "]",
-        "description":        data.get("description", ""),
-        "material":           data.get("material", ""),
-        "construction":       data.get("construction", ""),
-        "made_in":            data.get("made_in", ""),
-        "overall_dimensions": data.get("overall_dimensions", ""),
-        "rug_thickness":      data.get("rug_thickness", ""),
-        "care":               data.get("care", ""),
+        "price":              clean(price),
+        "description":        clean(data.get("description", "")),
+        "material":           clean(data.get("material", "")),
+        "construction":       clean(data.get("construction", "")),
+        "made_in":            clean(data.get("made_in", "")),
+        "overall_dimensions": clean(data.get("overall_dimensions", "")),
+        "care":               clean(data.get("care", "")),
+        "best_seller":        data.get("best_seller", "No"),
     }
 
 # ── driver ────────────────────────────────────────────────────────────────────
@@ -205,14 +254,21 @@ def make_driver():
     options.add_argument("--disable-popup-blocking")
     options.add_argument("--window-size=1440,900")
     options.add_argument("--lang=en-US,en;q=0.9")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-background-networking")
     options.add_argument(
         "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     )
     driver = uc.Chrome(options=options)
-    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-    })
+    time.sleep(2)
+    try:
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        })
+    except Exception:
+        pass
     return driver
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -243,7 +299,7 @@ def scrape_luluandgeorgia():
         total = len(products)
         print(f"Found {total} distinct products.")
 
-        for p in products[:5]:  # TEST: first 5 only
+        for p in products:
             already_scraped = load_already_scraped()
             if p['url'] in already_scraped:
                 continue
@@ -257,13 +313,14 @@ def scrape_luluandgeorgia():
                     'product_url':         p['url'],
                     'colors':              page_data['colors'],
                     'sizes':               page_data['sizes'],
+                    'price':               page_data['price'],
                     'description':         page_data['description'],
                     'material':            page_data['material'],
                     'construction':        page_data['construction'],
                     'made_in':             page_data['made_in'],
                     'overall_dimensions':  page_data['overall_dimensions'],
-                    'rug_thickness':       page_data['rug_thickness'],
                     'care':                page_data['care'],
+                    'best_seller':         page_data['best_seller'],
                 }
                 append_row(row)
                 scraped_this_run += 1
@@ -274,7 +331,9 @@ def scrape_luluandgeorgia():
                 err = str(e)
                 failed += 1
                 print(f"  ✗ Error: {err[:120]}")
-                if "invalid session id" in err or "session deleted" in err or "no such window" in err:
+                if ("invalid session id" in err or "session deleted" in err
+                        or "no such window" in err or "Read timed out" in err
+                        or "HTTPConnectionPool" in err or "Connection refused" in err):
                     print("  [!] Browser session lost — restarting Chrome...")
                     try:
                         driver.quit()
